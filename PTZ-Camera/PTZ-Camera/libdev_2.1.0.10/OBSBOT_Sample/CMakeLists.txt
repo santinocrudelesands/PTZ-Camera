@@ -50,6 +50,23 @@ elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     message(FATAL_ERROR "Unsupported Linux SDK architecture: ${CMAKE_SYSTEM_PROCESSOR}")
   endif()
   set(SDK_LINK_PATH "${SDK_ROOT}/linux/${SDK_LINUX_ARCH}-release")
+
+  # The vendor libdev.so needs glibc 2.34 / GLIBCXX_3.4.30. On older systems (Ubuntu 20.04)
+  # use a patched copy plus the libdev_compat shim; see ../../compat/patch_libdev.py.
+  set(OBSBOT_GLIBC_COMPAT AUTO CACHE STRING "Patch libdev for glibc < 2.34 (AUTO, ON, OFF)")
+  set_property(CACHE OBSBOT_GLIBC_COMPAT PROPERTY STRINGS AUTO ON OFF)
+  if(OBSBOT_GLIBC_COMPAT STREQUAL "AUTO")
+    execute_process(COMMAND getconf GNU_LIBC_VERSION OUTPUT_VARIABLE _glibc OUTPUT_STRIP_TRAILING_WHITESPACE)
+    string(REGEX MATCH "[0-9.]+$" _glibc "${_glibc}")
+    if(_glibc AND _glibc VERSION_LESS 2.34)
+      set(_use_compat ON)
+    else()
+      set(_use_compat OFF)
+    endif()
+    message(STATUS "glibc ${_glibc}: OBSBOT_GLIBC_COMPAT -> ${_use_compat}")
+  else()
+    set(_use_compat ${OBSBOT_GLIBC_COMPAT})
+  endif()
 else()
   message(FATAL_ERROR "Unsupported SDK platform: ${CMAKE_SYSTEM_NAME}")
 endif()
@@ -86,8 +103,32 @@ elseif(WIN32)
 
   target_link_libraries(${OBSBOT_Target} PRIVATE libdev)
 else()
-  target_link_directories(${OBSBOT_Target} PRIVATE "${SDK_LINK_PATH}")
-  target_link_libraries(${OBSBOT_Target} PRIVATE dev)
+  # Linux: libdev.so / libdev.so.1 in the SDK are text stubs, so link the real file and
+  # recreate the symlinks next to the executable.
+  set(SDK_RUNTIME_PATH "${CMAKE_BINARY_DIR}/sdk-runtime")
+  set(SDK_LIBDEV "${SDK_RUNTIME_PATH}/libdev.so.1.0.0")
+  file(MAKE_DIRECTORY "${SDK_RUNTIME_PATH}")
+  if(_use_compat)
+    find_package(Python3 REQUIRED COMPONENTS Interpreter)
+    set(COMPAT_DIR "${SDK_ROOT}/../compat")
+    message(STATUS "Patching libdev for glibc < 2.34")
+    execute_process(
+      COMMAND "${Python3_EXECUTABLE}" "${COMPAT_DIR}/patch_libdev.py" "${SDK_LINK_PATH}/libdev.so.1.0.0" "${SDK_LIBDEV}"
+      RESULT_VARIABLE _patch_result)
+    if(NOT _patch_result EQUAL 0)
+      message(FATAL_ERROR "patch_libdev.py failed")
+    endif()
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+      "${SDK_LINK_PATH}/libdev.so.1.0.0" "${COMPAT_DIR}/patch_libdev.py")
+    add_library(dev_compat SHARED "${COMPAT_DIR}/libdev_compat.cpp")
+    find_package(Threads REQUIRED)
+    target_link_libraries(dev_compat PRIVATE "-Wl,--no-as-needed" Threads::Threads)
+    set_target_properties(dev_compat PROPERTIES LIBRARY_OUTPUT_DIRECTORY "${SDK_RUNTIME_PATH}")
+    target_link_libraries(${OBSBOT_Target} PRIVATE "-Wl,--no-as-needed" dev_compat "-Wl,--as-needed")
+  else()
+    configure_file("${SDK_LINK_PATH}/libdev.so.1.0.0" "${SDK_LIBDEV}" COPYONLY)
+  endif()
+  target_link_libraries(${OBSBOT_Target} PRIVATE "${SDK_LIBDEV}")
   set_target_properties(
     ${OBSBOT_Target}
     PROPERTIES BUILD_RPATH "$ORIGIN"
@@ -107,24 +148,31 @@ endif()
 set_target_properties(${OBSBOT_Target} PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${SAMPLE_OUTPUT_PATH}")
 
 # 在构建目录生成复制脚本，仅复制动态库，避免旧示例程序覆盖新编译的程序。
+if(NOT SDK_RUNTIME_PATH)
+  set(SDK_RUNTIME_PATH "${SDK_LINK_PATH}")
+endif()
 file(
   GENERATE
   OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/CopyRuntime-$<CONFIG>.cmake"
   CONTENT
     "
-file(GLOB runtime_libraries \"${SDK_LINK_PATH}/*.dll\" \"${SDK_LINK_PATH}/*.dylib\" \"${SDK_LINK_PATH}/*.so*\")
+file(GLOB runtime_libraries \"${SDK_RUNTIME_PATH}/*.dll\" \"${SDK_RUNTIME_PATH}/*.dylib\" \"${SDK_RUNTIME_PATH}/*.so*\")
 foreach(runtime_library IN LISTS runtime_libraries)
     get_filename_component(runtime_name \"\${runtime_library}\" NAME)
     configure_file(\"\${runtime_library}\" \"$<TARGET_FILE_DIR:${OBSBOT_Target}>/\${runtime_name}\" COPYONLY)
 endforeach()
+if(\"${CMAKE_SYSTEM_NAME}\" STREQUAL \"Linux\")
+    execute_process(COMMAND \"${CMAKE_COMMAND}\" -E create_symlink libdev.so.1.0.0 libdev.so.1
+                    WORKING_DIRECTORY \"$<TARGET_FILE_DIR:${OBSBOT_Target}>\")
+endif()
 ")
 add_custom_command(
   TARGET ${OBSBOT_Target}
   POST_BUILD
   COMMAND "${CMAKE_COMMAND}" -P "${CMAKE_CURRENT_BINARY_DIR}/CopyRuntime-$<CONFIG>.cmake"
-  COMMAND "${CMAKE_COMMAND}" -E make_directory "${SDK_LINK_PATH}"
+  COMMAND "${CMAKE_COMMAND}" -E make_directory "${SDK_RUNTIME_PATH}"
   COMMAND "${CMAKE_COMMAND}" -E copy_if_different "$<TARGET_FILE:${OBSBOT_Target}>"
-          "${SDK_LINK_PATH}/$<TARGET_FILE_NAME:${OBSBOT_Target}>"
+          "${SDK_RUNTIME_PATH}/$<TARGET_FILE_NAME:${OBSBOT_Target}>"
   COMMENT "Copy SDK runtime libraries and package OBSBOT_Sample"
   VERBATIM)
 
@@ -134,8 +182,4 @@ set(PROJECT_RUN_DIR ${CMAKE_BINARY_DIR}/rundir)
 # target
 install(TARGETS ${OBSBOT_Target} DESTINATION ${PROJECT_RUN_DIR})
 # depend lib
-if(APPLE)
-  install(DIRECTORY ${SDK_LINK_PATH}/ DESTINATION ${PROJECT_RUN_DIR})
-else()
-  install(DIRECTORY ${SDK_LINK_PATH}/ DESTINATION ${PROJECT_RUN_DIR})
-endif()
+install(DIRECTORY ${SDK_RUNTIME_PATH}/ DESTINATION ${PROJECT_RUN_DIR})

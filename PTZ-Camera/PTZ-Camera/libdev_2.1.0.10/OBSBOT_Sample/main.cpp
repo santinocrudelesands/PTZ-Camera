@@ -296,7 +296,7 @@ void setZoneTrackInfoForTinySE(std::string dev_sn)
 	tinySE->aiSetLimitedZoneTrackInitPosR(&init_pos);
 
 	/// zone track auto select target
-	tinySE->aiSetLimitedZoneTrackAutoSeleIctR(true);
+	tinySE->aiSetLimitedZoneTrackAutoSelectR(true);
 
 	/// Enable the auto tracking of gimbal after setting
 	tinySE->aiSetZoneTrackGimbalEnabledR(true);

@@ -1,0 +1,8 @@
+# conda env create -f environment.yml && conda activate ptz-camera
+# conda-forge's Python is built against glibc 2.17, so this also works on Ubuntu 20.04.
+name: ptz-camera
+channels:
+  - conda-forge
+dependencies:
+  - python=3.12
+  - pyelftools   # optional: inspecting ELF symbol versions
